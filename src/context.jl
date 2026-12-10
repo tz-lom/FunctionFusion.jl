@@ -1,3 +1,47 @@
+struct Default end
+
+struct AssignContextValue{A,T,V}
+    value::V
+
+    function AssignContextValue(path...; value = Default(), type = Default)
+        if value isa Default && type==Default
+            error("No assignment specified, looks like an error")
+        end
+        a_type = FunctionFusion.artifact_type(path[end])
+        if value isa Default
+            # No value specialized, check type
+            if type == Default
+                type = a_type
+            else
+                if !(type <: a_type)
+                    error("Type specialization must adhere to Artifact requirement")
+                end
+            end
+        else
+            if !(value isa a_type)
+                error("Value type is not matching Artifact type")
+            end
+            if type == Default
+                type = typeof(value)
+            else
+                if !(value isa type)
+                    error("Value type is not matching requested type")
+                end
+            end
+        end
+        new{Tuple{path...},type,typeof(value)}(value)
+    end
+end
+
+function check_unique(assignments)
+    artifact_path(::Type{AssignContextValue{A,T,V}}) where {A,T,V} = A
+
+    if !allunique(map(artifact_path, assignments))
+        error("Artifact assignment is defined multiple times for same artifact")
+    end
+end
+
+
 abstract type AbstractContext end
 
 abstract type ContextStack{Prev,Curr} end
@@ -64,7 +108,7 @@ end
 
 function Base.setindex!(c::C, v, ::Type{T}) where {C<:AbstractContext,T<:Artifact}
     if !isnothing(getfield(c, key(c, T)))
-        error("Artifact [$T] is already set")
+        error("Artifact is already set")
     end
     return setfield!(c, key(c, T), type(c, T)(v))
 end
@@ -75,7 +119,7 @@ function Base.setindex!(
     ::Type{T},
 ) where {Root,Prev,T<:Artifact}
     if !isnothing(getfield(c.root, key(c.root, ContextStack{Prev,T})))
-        error("Artifact $Prev[$T] is already set")
+        error("Artifact is already set")
     end
     return setfield!(
         c.root,
@@ -96,25 +140,20 @@ function define_context(context_name, artifacts...)
     artifacts = filter(x -> x != (), artifacts)
 
     function enum_fields(x::Type{T}) where {T<:Artifact}
-        return [T => Some{artifact_type(x)}]
+        return [(T,) => T]
     end
 
-    function enum_fields(x::Type{T}, ::Type{Parent}) where {T<:Artifact,Parent}
-        return [ContextStack{Parent,T} => Some{artifact_type(x)}]
+    function enum_fields(x::Type{T}, parents) where {T<:Artifact}
+        return [(parents..., T) => T]
     end
 
     function enum_fields(context::Type{C}) where {C<:AbstractContext}
-        return mapreduce(
-            (x) -> enum_fields(x, ContextStack{C}),
-            append!,
-            keys(context),
-            init = [],
-        )
+        return mapreduce((x) -> enum_fields(x, (C,)), append!, keys(context), init = [])
     end
 
-    function enum_fields(context::Type{C}, ::Type{Parent}) where {C<:AbstractContext,Parent}
+    function enum_fields(context::Type{C}, parents) where {C<:AbstractContext}
         return mapreduce(
-            (x) -> enum_fields(x, ContextStack{Parent,C}),
+            (x) -> enum_fields(x, (parents..., C)),
             append!,
             keys(context),
             init = [],
@@ -122,33 +161,179 @@ function define_context(context_name, artifacts...)
     end
 
     fields = mapreduce(enum_fields, append!, artifacts, init = [])
+    names = [Symbol(:f, i) for i in eachindex(fields)] # each one get it's own name
 
+    function determine_type(x)
+        i, (_, artifact) = x
 
-    fields_expr = map(enumerate(fields)) do (i, (_, type))
-        local name = Symbol(:f, i)
-        :($name::Union{Nothing,$type})
+        if isabstracttype(artifact_type(artifact))
+            Symbol(:T, i)
+        else
+            artifact_type(artifact)
+        end
     end
 
-    key_expr = map(enumerate(fields)) do (i, (name, type))
-        local sym_name = Symbol(:f, i)
+    types = map(determine_type, enumerate(fields))
+    template_types = filter(x -> isa(x, Symbol), types)
+    fqn_context = if isempty(template_types)
+        context_name
+    else
+        Expr(:curly, context_name, template_types...)
+    end
+
+    in_where(expr) =
+        if isempty(template_types)
+            expr
+        else
+            Expr(:where, expr, template_types...)
+        end
+
+    function stack(x)
+        if length(x)==1
+            if x[1] <: Artifact
+                x[1]
+            else
+                ContextStack{x[1]}
+            end
+        else
+            ContextStack{stack(x[1:(end-1)]),x[end]}
+        end
+    end
+    #stack(prev, next...) = ContextStack{prev,stack(next...)}
+    paths = [stack(path) for (path, _) in fields]
+
+
+
+    fields_expr = map(eachindex(fields)) do i
+        name = names[i]
+        type = types[i]
+        :($name::Union{Nothing,Some{$type}})
+    end
+
+    key_expr = map(eachindex(fields)) do i
+        name = names[i]
+        path = paths[i]
+        type = types[i]
+
+        type_call = Expr(
+            :(=),
+            in_where(
+                Expr(
+                    :call,
+                    Expr(:(.), FunctionFusion, QuoteNode(:type)),
+                    Expr(:(::), fqn_context),
+                    Expr(:(::), Type{path}),
+                ),
+            ),
+            Expr(:curly, :Some, type),
+        )
 
         quote
-            $FunctionFusion.key(::$context_name, ::Type{$name}) = $(QuoteNode(sym_name))
-            $FunctionFusion.type(::$context_name, ::Type{$name}) = $type
+            $FunctionFusion.key(::$context_name, ::Type{$path}) = $(QuoteNode(name))
+            $type_call
         end
     end
 
+    keys_expr = Expr(
+        :(=),
+        in_where(
+            Expr(
+                :call,
+                Expr(:(.), Base, QuoteNode(:keys)),
+                Expr(:(::), Expr(:curly, :Type, fqn_context)),
+            ),
+        ),
+        Tuple([name for name in artifacts]),
+    )
+
+
+
+    function determine_cg_types(x)
+        i, (_, artifact) = x
+
+        if isabstracttype(artifact_type(artifact))
+            Expr(:(=), types[i], artifact_type(artifact))
+        else
+            missing
+        end
+    end
+
+    cg_types = collect(skipmissing(map(determine_cg_types, enumerate(fields))))
+    cg_fiels = [:($name = nothing) for name in names]
+
+    cg_constructor = Expr(
+        :quote,
+        Expr(
+            :block,
+            Expr(
+                :return,
+                Expr(
+                    :call,
+                    if isempty(template_types)
+                        context_name
+                    else
+                        Expr(:curly, context_name, [Expr(:$, t) for t in template_types]...)
+                    end,
+                    [Expr(:$, n) for n in names]...,
+                ),
+            ),
+        ),
+    )
+
+    function if_condition(enumerated_field)
+        i, (path, artifact) = enumerated_field
+
+        tpl = if isabstracttype(artifact_type(artifact))
+            # template and value
+            Expr(:(=), types[i], :T)
+        else
+            :()
+        end
+
+        :(
+            if Path == Tuple{$(path...)}
+                $(names[i]) = :(Some(assignments[$i].value))
+                $tpl
+                return nothing
+            end
+        )
+    end
+
+    cg_conditions = map(if_condition, enumerate(fields))
+
+    context_generator = quote
+        @generated function $context_name(assignments...)
+
+            $check_unique(assignments)
+
+            $(cg_types...)
+            $(cg_fiels...)
+
+            function parse_value(i, a::Type{$AssignContextValue{Path,T,V}}) where {Path,T,V}
+
+                $(cg_conditions...)
+                error("Unknown Artifact for value assignment")
+
+            end
+
+            for (i, a) in enumerate(assignments)
+                parse_value(i, a)
+            end
+
+            return $cg_constructor
+        end
+
+    end
+
+
     return quote
-        mutable struct $context_name <: $AbstractContext
+        mutable struct $fqn_context <: $AbstractContext
             $(fields_expr...)
-
-            $context_name() = new($([nothing for _ in fields]...))
         end
 
-        function Base.keys(::Type{$context_name})
-            return $(Tuple([name for name in artifacts]))
-        end
+        $context_generator
 
+        $keys_expr
         $(key_expr...)
 
     end
