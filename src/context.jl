@@ -17,6 +17,7 @@ struct AssignContextValue{A,T,V}
                     error("Type specialization must adhere to Artifact requirement")
                 end
             end
+            value = nothing
         else
             if !(value isa a_type)
                 error("Value type is not matching Artifact type")
@@ -28,6 +29,7 @@ struct AssignContextValue{A,T,V}
                     error("Value type is not matching requested type")
                 end
             end
+            value = Some(value)
         end
         new{Tuple{path...},type,typeof(value)}(value)
     end
@@ -234,19 +236,8 @@ function define_context(context_name, artifacts...)
         end
     end
 
-    keys_expr = Expr(
-        :(=),
-        in_where(
-            Expr(
-                :call,
-                Expr(:(.), Base, QuoteNode(:keys)),
-                Expr(:(::), Expr(:curly, :Type, fqn_context)),
-            ),
-        ),
-        Tuple([name for name in artifacts]),
-    )
-
-
+    keys_expr =
+        :(Base.keys(::Type{<:$context_name}) = $(Tuple([name for name in artifacts])))
 
     function determine_cg_types(x)
         i, (_, artifact) = x
@@ -292,7 +283,7 @@ function define_context(context_name, artifacts...)
 
         :(
             if Path == Tuple{$(path...)}
-                $(names[i]) = :(Some(assignments[$i].value))
+                $(names[i]) = :(assignments[$i].value)
                 $tpl
                 return nothing
             end
