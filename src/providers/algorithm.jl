@@ -96,10 +96,13 @@ function define_algorithm(
 
     inputs = []
     set_inputs = []
+    assign_inputs = []
+
     for (i, arg) in enumerate(args)
         input = Symbol("input", i)
         push!(inputs, :($input::$(artifact_type(arg))))
         push!(set_inputs, :(context[$arg] = $input))
+        push!(assign_inputs, :($AssignContextValue($arg; value = $input)))
     end
 
 
@@ -129,8 +132,7 @@ function define_algorithm(
     if implement
         impl = quote
             function $name($(inputs...))
-                local context = $ctx_name()
-                $(set_inputs...)
+                local context = $ctx_name($(assign_inputs...))
                 result = $result
                 return result
             end

@@ -9,4 +9,5 @@ include("provider.jl")
 include("audit.jl")
 
 include("usecases.jl")
+include("trimmable.jl")
 
