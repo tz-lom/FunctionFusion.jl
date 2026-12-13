@@ -1,5 +1,6 @@
 [deps]
+DeepDiffs = "ab62b9b5-e342-54a8-a765-a90f495de1a6"
+FunctionFusion = "d89a494f-3841-4324-82bc-a003799788bd"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
-DeepDiffs = "ab62b9b5-e342-54a8-a765-a90f495de1a6"
-
+TrimCheck = "f940d764-e397-4179-96e0-76ce55cfe39b"
